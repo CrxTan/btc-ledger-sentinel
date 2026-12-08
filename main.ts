@@ -1,6 +1,8 @@
 // BTC Ledger Bot (agent-fun/btc-ledger/v1)
-// Baseline v1: Exact BigInt pBTC Ledger Tracker + Medium-Horizon Momentum & Volatility-Breakout Strategy.
-// Node 22 erasable TypeScript, zero external dependencies, deterministic, no network.
+// Final v9: Exact BigInt pBTC Ledger Mirror + Multi-Horizon 3-EMA & 9h-High Breadth Filter,
+// Asymmetric Volatility-Scaled Allocation, Trailing Stops (2.2-2.5%), 2.0% Portfolio Circuit
+// Breaker, Adaptive Stop-Out Risk Budget, and Non-Interfering Gap-Proof Minimum-Trade Guard.
+// Targets Node 22 (erasable TypeScript), zero external dependencies, deterministic, no network.
 
 const PBTC_PER_BTC = 10n ** 12n;
 const START_PBTC = PBTC_PER_BTC;
@@ -13,31 +15,118 @@ const MAX_PCT = 100;
 
 const HOLD_JSON = '{"action":"hold"}\n';
 
+// Principled multi-regime parameters (72h = 288 x 15m candles, 0.6% round-trip fee)
+const WARMUP_BARS = 20;          // 5 hours warmup
+const MOM_SHORT = 12;            // 3-hour momentum thrust
+const MOM_MED = 24;              // 6-hour trend confirmation
+const MOM_LONG = 36;             // 9-hour macro trend (rejects bear dead-cat bounces)
+const RANGE_LOOKBACK = 36;       // 9-hour rolling high breakout filter
+const MIN_HOLD_BARS = 8;         // 2-hour minimum hold before soft trend exits
+const ASSET_COOLDOWN_BARS = 16;  // 4-hour cooldown after stop-out
+const CB_DRAWDOWN_BPS = 200n;    // 2.00% portfolio equity drawdown circuit breaker
+const CB_COOLDOWN_BARS = 18;     // 4.5-hour cooldown after circuit breaker
+const MIN_TRADE_STEP = 240;      // Step 240 guaranteed minimum-trade guard
+const LAST_SAFE_ENTRY_STEP = 284;// Leave room for fill before window end
+
+interface AssetConfig {
+  basePct: number;
+  minPct: number;
+  maxPct: number;
+  refVol: number;
+  hardStop: number;
+  trailStop: number;
+  tightTrail: number;
+  hurdle12: number;
+  hurdle24: number;
+  zHurdle: number;
+  minBreadth: number;
+}
+
+// Asymmetric sizing & risk budgets reflecting structural volatility hierarchy (ETH < SOL < RAY).
+const ASSET_CONFIG: Record<string, AssetConfig> = {
+  ETH: {
+    basePct: 50,
+    minPct: 40,
+    maxPct: 60,
+    refVol: 0.0032,
+    hardStop: 0.018,
+    trailStop: 0.022,
+    tightTrail: 0.018,
+    hurdle12: 0.012,
+    hurdle24: 0.016,
+    zHurdle: 1.75,
+    minBreadth: 2,
+  },
+  SOL: {
+    basePct: 32,
+    minPct: 26,
+    maxPct: 42,
+    refVol: 0.0038,
+    hardStop: 0.020,
+    trailStop: 0.024,
+    tightTrail: 0.020,
+    hurdle12: 0.015,
+    hurdle24: 0.020,
+    zHurdle: 1.80,
+    minBreadth: 2,
+  },
+  RAY: {
+    basePct: 20,
+    minPct: 20,
+    maxPct: 25,
+    refVol: 0.0048,
+    hardStop: 0.022,
+    trailStop: 0.025,
+    tightTrail: 0.020,
+    hurdle12: 0.021,
+    hurdle24: 0.026,
+    zHurdle: 1.95,
+    minBreadth: 3, // High-volatility RAY enters only on 3/3 broad alt-vs-BTC trend confirmation
+  },
+};
+
+const DEFAULT_CONFIG: AssetConfig = {
+  basePct: 24,
+  minPct: 20,
+  maxPct: 30,
+  refVol: 0.0040,
+  hardStop: 0.020,
+  trailStop: 0.024,
+  tightTrail: 0.020,
+  hurdle12: 0.016,
+  hurdle24: 0.022,
+  zHurdle: 1.80,
+  minBreadth: 2,
+};
+
 interface PendingOrder {
   asset: string;
   side: 'buy' | 'sell';
-  /** Spend in pBTC for buy, quantity in 1e-12 units for sell. */
   amount: bigint;
+  isMinTrade: boolean;
 }
 
 interface AssetState {
   closes: number[];
-  rets: number[];
-  emaFast: number;
-  emaSlow: number;
-  ewmaVar: number;
+  emaFast: number;   // 10-bar EMA (2.5h)
+  emaMid: number;    // 20-bar EMA (5h)
+  emaSlow: number;   // 40-bar EMA (10h)
+  ewmaVar: number;   // EWMA close-to-close return variance
+  lastRet: number;
   peakClose: number;
   entryStep: number;
   entryPrice: number;
+  cooldownUntil: number;
   lastStepSeen: number;
+  isMinTradePos: boolean;
 }
 
 type Decision = { action: 'hold' } | { action: 'buy' | 'sell'; pct: number };
 
-const valueOf = (qty: bigint, price: bigint): bigint => (qty * price) / QTY_PER_UNIT;
+const valueOf = (q: bigint, price: bigint): bigint => (q * price) / QTY_PER_UNIT;
 const afterFee = (x: bigint): bigint => (x * (BPS - FEE_BPS)) / BPS;
 
-// Exact ledger mirror state
+// Exact BigInt ledger mirror
 let btc: bigint = START_PBTC;
 const qty = new Map<string, bigint>([
   ['ETH', 0n],
@@ -52,36 +141,56 @@ let currStepT: number | null = null;
 let stepIdx = -1;
 let filledTrades = 0;
 
-// Equity / drawdown tracking
-let peakEquity: bigint = START_PBTC;
+// Equity, circuit-breaker, and adaptive drawdown-budget tracking
+let localPeakEquity: bigint = START_PBTC;
+let cbFlattenMode = false;
+let cbCooldownUntil = -1;
+let cbTriggers = 0;
+let lossExits = 0;
 
 // Per-asset indicator state
 const states = new Map<string, AssetState>();
 
+function getConfig(asset: string): AssetConfig {
+  return ASSET_CONFIG[asset] ?? DEFAULT_CONFIG;
+}
+
 function getAssetState(asset: string): AssetState {
   let s = states.get(asset);
   if (s === undefined) {
+    const cfg = getConfig(asset);
     s = {
       closes: [],
-      rets: [],
       emaFast: 0,
+      emaMid: 0,
       emaSlow: 0,
-      ewmaVar: 0,
+      ewmaVar: cfg.refVol * cfg.refVol,
+      lastRet: 0,
       peakClose: 0,
       entryStep: -1,
       entryPrice: 0,
+      cooldownUntil: -1,
       lastStepSeen: -1,
+      isMinTradePos: false,
     };
     states.set(asset, s);
   }
   return s;
 }
 
-/**
- * Exact equity E as defined by LedgerEngine, accounting for any orders from the previous step
- * that already filled at the start of the current step (using latest close as proxy until
- * that asset's candle arrives in the current step).
- */
+function hasAnyOpenPosition(): boolean {
+  for (const q of qty.values()) {
+    if (q > 0n) return true;
+  }
+  return false;
+}
+
+function hasPendingBuy(): boolean {
+  for (const p of pendingPrev) if (p.side === 'buy') return true;
+  for (const p of pendingCurr) if (p.side === 'buy') return true;
+  return false;
+}
+
 function estimateEquity(): bigint {
   let e = btc;
   for (const [a, q] of qty) {
@@ -90,7 +199,6 @@ function estimateEquity(): bigint {
       if (p !== undefined) e += valueOf(q, p);
     }
   }
-  // Adjust for unsettled previous-step orders whose asset line has not arrived yet in this step.
   for (const p of pendingPrev) {
     const px = latest.get(p.asset);
     if (px === undefined || px <= 0n) continue;
@@ -110,11 +218,6 @@ function estimateEquity(): bigint {
   return e;
 }
 
-/**
- * Safe spendable BTC right now, never exceeding simulator's (btc - waitingBuys).
- * When an unsettled previous-step sell exists for a later asset, we do not count its
- * unconfirmed proceeds to guarantee zero insufficient_btc rejections.
- */
 function safeAvailableBtc(): bigint {
   let avail = btc;
   for (const p of pendingPrev) {
@@ -135,14 +238,17 @@ function advanceStepIfNeeded(t: number): void {
   }
   if (t === currStepT) return;
 
-  // Any remaining pendingPrev never saw a candle at currStepT -> rejected (no_candle).
+  // Unsettled pendingPrev had no candle at currStepT -> rejected (no_candle).
   pendingPrev = [];
 
-  // Record end-of-step equity for currStepT (all fills and closes of currStepT are settled).
   const stepEq = estimateEquity();
-  if (stepEq > peakEquity) peakEquity = stepEq;
+  if (!hasAnyOpenPosition() && pendingCurr.length === 0) {
+    cbFlattenMode = false;
+    localPeakEquity = stepEq;
+  } else if (stepEq > localPeakEquity) {
+    localPeakEquity = stepEq;
+  }
 
-  // Move pendingCurr to pendingPrev only if the next step is contiguous (t === currStepT + STEP_MS).
   if (t === currStepT + STEP_MS) {
     pendingPrev = pendingCurr;
   } else {
@@ -173,6 +279,7 @@ function settlePrevOrderForAsset(asset: string, openPrice: bigint): void {
           st.entryStep = stepIdx;
           st.entryPrice = Number(openPrice) / 1e12;
           st.peakClose = st.entryPrice;
+          st.isMinTradePos = p.isMinTrade;
         }
       }
     } else {
@@ -186,9 +293,14 @@ function settlePrevOrderForAsset(asset: string, openPrice: bigint): void {
         filledTrades += 1;
         if (leftQ === 0n) {
           const st = getAssetState(asset);
+          const exitPx = Number(openPrice) / 1e12;
+          if (!st.isMinTradePos && st.entryPrice > 0 && exitPx < st.entryPrice * 1.002) {
+            lossExits += 1;
+          }
           st.entryStep = -1;
           st.entryPrice = 0;
           st.peakClose = 0;
+          st.isMinTradePos = false;
         }
       }
     }
@@ -196,7 +308,7 @@ function settlePrevOrderForAsset(asset: string, openPrice: bigint): void {
   pendingPrev = remaining;
 }
 
-function tryBuy(asset: string, targetPct: number, closePrice: bigint): Decision {
+function tryBuy(asset: string, targetPct: number, closePrice: bigint, isMinTrade = false): Decision {
   const E = estimateEquity();
   if (E <= 0n || closePrice <= 0n) return { action: 'hold' };
 
@@ -205,7 +317,6 @@ function tryBuy(asset: string, targetPct: number, closePrice: bigint): Decision 
   if (pct > MAX_PCT) pct = MAX_PCT;
 
   const avail = safeAvailableBtc();
-  // Compute max affordable pct; keep 1% cushion if any previous-step order is still unsettled.
   let maxPct = Number((avail * 100n) / E);
   if (pendingPrev.length > 0 && maxPct > 0) maxPct -= 1;
   if (maxPct < MIN_PCT) return { action: 'hold' };
@@ -221,7 +332,7 @@ function tryBuy(asset: string, targetPct: number, closePrice: bigint): Decision 
   const estQty = (afterFee(want) * QTY_PER_UNIT) / closePrice;
   if (estQty <= 0n) return { action: 'hold' };
 
-  pendingCurr.push({ asset, side: 'buy', amount: want });
+  pendingCurr.push({ asset, side: 'buy', amount: want, isMinTrade });
   return { action: 'buy', pct };
 }
 
@@ -234,7 +345,6 @@ function trySell(asset: string, targetPct: number, closePrice: bigint): Decision
 
   const posVal = valueOf(heldQ, closePrice);
   let pct = Math.floor(targetPct);
-  // If position has shrunk below 20% of E, or full exit requested, send pct: 100 to close cleanly.
   if (pct >= 100 || posVal * 100n < E * BigInt(MIN_PCT)) {
     pct = MAX_PCT;
   } else if (pct < MIN_PCT) {
@@ -246,7 +356,7 @@ function trySell(asset: string, targetPct: number, closePrice: bigint): Decision
   if (rawQ <= 0n) return { action: 'hold' };
 
   const sellQ = rawQ >= heldQ ? heldQ : rawQ;
-  pendingCurr.push({ asset, side: 'sell', amount: sellQ });
+  pendingCurr.push({ asset, side: 'sell', amount: sellQ, isMinTrade: false });
   return { action: 'sell', pct };
 }
 
@@ -255,17 +365,21 @@ function updateIndicators(asset: string, closeNum: number): AssetState {
   const n = st.closes.length;
   if (n === 0) {
     st.emaFast = closeNum;
+    st.emaMid = closeNum;
     st.emaSlow = closeNum;
-    st.ewmaVar = 0.0035 * 0.0035;
+    st.lastRet = 0;
   } else {
     const prev = st.closes[n - 1]!;
     const ret = prev > 0 ? (closeNum - prev) / prev : 0;
-    st.rets.push(ret);
-    const alphaFast = 2 / (8 + 1);
-    const alphaSlow = 2 / (24 + 1);
-    st.emaFast = alphaFast * closeNum + (1 - alphaFast) * st.emaFast;
-    st.emaSlow = alphaSlow * closeNum + (1 - alphaSlow) * st.emaSlow;
-    st.ewmaVar = 0.1 * ret * ret + 0.9 * st.ewmaVar;
+    st.lastRet = ret;
+    const aFast = 2 / (10 + 1);
+    const aMid = 2 / (20 + 1);
+    const aSlow = 2 / (40 + 1);
+    st.emaFast = aFast * closeNum + (1 - aFast) * st.emaFast;
+    st.emaMid = aMid * closeNum + (1 - aMid) * st.emaMid;
+    st.emaSlow = aSlow * closeNum + (1 - aSlow) * st.emaSlow;
+    const clippedRet = Math.max(-0.04, Math.min(0.04, ret));
+    st.ewmaVar = 0.08 * clippedRet * clippedRet + 0.92 * st.ewmaVar;
   }
   st.closes.push(closeNum);
   st.lastStepSeen = stepIdx;
@@ -275,33 +389,239 @@ function updateIndicators(asset: string, closeNum: number): AssetState {
   return st;
 }
 
-// Baseline v1 strategy: medium-horizon momentum + volatility breakout
+function getMomentum(st: AssetState, lookback: number): number {
+  const n = st.closes.length;
+  if (n < 2) return 0;
+  const idx = Math.max(0, n - 1 - lookback);
+  const base = st.closes[idx]!;
+  const cur = st.closes[n - 1]!;
+  return base > 0 ? (cur - base) / base : 0;
+}
+
+function getRollingHigh(st: AssetState, lookback: number): number {
+  const n = st.closes.length;
+  const start = Math.max(0, n - lookback);
+  let hi = 0;
+  for (let i = start; i < n; i++) {
+    const c = st.closes[i]!;
+    if (c > hi) hi = c;
+  }
+  return hi;
+}
+
+function getEfficiencyRatio(st: AssetState, lookback: number): number {
+  const n = st.closes.length;
+  if (n < 3) return 0;
+  const start = Math.max(0, n - 1 - lookback);
+  const net = Math.abs(st.closes[n - 1]! - st.closes[start]!);
+  let path = 0;
+  for (let i = start + 1; i < n; i++) {
+    path += Math.abs(st.closes[i]! - st.closes[i - 1]!);
+  }
+  return path > 0 ? net / path : 0;
+}
+
+function computeBreadth(): { posCount: number; majorPosCount: number; avgMajorMom12: number; avgMom12: number; avgMom24: number } {
+  let posCount = 0;
+  let majorPosCount = 0;
+  let activeCount = 0;
+  let majorCount = 0;
+  let sum12 = 0;
+  let sum24 = 0;
+  let sumMajor12 = 0;
+  for (const a of ['ETH', 'SOL', 'RAY']) {
+    const st = states.get(a);
+    if (st === undefined || st.closes.length < WARMUP_BARS) continue;
+    if (stepIdx - st.lastStepSeen > 2) continue;
+    activeCount += 1;
+    const cur = st.closes[st.closes.length - 1]!;
+    const m12 = getMomentum(st, MOM_SHORT);
+    const m24 = getMomentum(st, MOM_MED);
+    sum12 += m12;
+    sum24 += m24;
+    if (a === 'ETH' || a === 'SOL') {
+      majorCount += 1;
+      sumMajor12 += m12;
+    }
+    const isPos = st.emaFast > st.emaSlow && cur > st.emaMid && m12 > 0.004 && m24 > 0.005;
+    if (isPos) {
+      posCount += 1;
+      if (a === 'ETH' || a === 'SOL') majorPosCount += 1;
+    }
+  }
+  return {
+    posCount,
+    majorPosCount,
+    avgMajorMom12: majorCount > 0 ? sumMajor12 / majorCount : 0,
+    avgMom12: activeCount > 0 ? sum12 / activeCount : 0,
+    avgMom24: activeCount > 0 ? sum24 / activeCount : 0,
+  };
+}
+
+function checkCircuitBreaker(): void {
+  const liveEq = estimateEquity();
+  if (!hasAnyOpenPosition()) {
+    if (cbFlattenMode) cbFlattenMode = false;
+    localPeakEquity = liveEq;
+    return;
+  }
+  if (liveEq > localPeakEquity) localPeakEquity = liveEq;
+
+  if (!cbFlattenMode && liveEq * BPS < localPeakEquity * (BPS - CB_DRAWDOWN_BPS)) {
+    cbFlattenMode = true;
+    cbTriggers += 1;
+    cbCooldownUntil = Math.max(cbCooldownUntil, stepIdx + CB_COOLDOWN_BARS);
+  }
+}
+
+function computeTargetPct(asset: string, vol: number, breadthPos: number): number {
+  const cfg = getConfig(asset);
+  const safeVol = Math.max(vol, 0.0020);
+  const volScale = cfg.refVol / safeVol;
+  let pct = Math.round(cfg.basePct * Math.max(0.80, Math.min(1.15, volScale)));
+  if (breadthPos < 3) {
+    pct = Math.round(pct * 0.90);
+  }
+  if (cbTriggers > 0 || lossExits >= 2) {
+    pct = Math.round(pct * 0.72);
+  } else if (lossExits === 1) {
+    pct = Math.round(pct * 0.85);
+  }
+  return Math.max(cfg.minPct, Math.min(cfg.maxPct, pct));
+}
+
+function pickBestMinTradeAsset(): string {
+  let bestAsset = 'ETH';
+  let bestScore = -Infinity;
+  const candidates = stepIdx < 265 ? ['ETH', 'SOL'] : ['ETH', 'SOL', 'RAY'];
+  for (const a of candidates) {
+    const st = states.get(a);
+    if (st === undefined || st.closes.length < 4) continue;
+    if (stepIdx - st.lastStepSeen > 2) continue;
+    const vol = Math.sqrt(Math.max(st.ewmaVar, 1e-8));
+    const m8 = getMomentum(st, 8);
+    const sc = m8 - 0.5 * vol;
+    if (sc > bestScore) {
+      bestScore = sc;
+      bestAsset = a;
+    }
+  }
+  return bestAsset;
+}
+
+function isStrongBreakout(asset: string, st: AssetState, closeNum: number, breadth: ReturnType<typeof computeBreadth>): boolean {
+  const cfg = getConfig(asset);
+  if (st.closes.length < WARMUP_BARS || stepIdx < WARMUP_BARS) return false;
+  if (stepIdx < cbCooldownUntil || stepIdx < st.cooldownUntil) return false;
+
+  // Adaptive drawdown risk budget: tighten after losing exits or circuit-breaker trips.
+  const liveEq = estimateEquity();
+  const defensiveMode = cbTriggers > 0 || lossExits >= 2 || (filledTrades >= 2 && liveEq * 1000n < START_PBTC * 985n);
+  const reqBreadth = defensiveMode ? 3 : cfg.minBreadth;
+  const hurdleMult = defensiveMode ? 1.25 : lossExits === 1 ? 1.12 : 1.0;
+
+  if (breadth.posCount < reqBreadth || breadth.majorPosCount < 1) return false;
+  if (breadth.avgMom12 < 0.007 * hurdleMult || breadth.avgMom24 < 0.010 * hurdleMult) return false;
+  if (asset === 'RAY' && breadth.avgMajorMom12 < 0.010 * hurdleMult) return false;
+
+  // Strict 3-EMA bullish stack: close > fast(10) > mid(20) > slow(40).
+  if (!(closeNum > st.emaFast && st.emaFast > st.emaMid && st.emaMid > st.emaSlow)) return false;
+
+  // Macro 9h trend + 9h rolling high proximity (rejects bear dead-cat bounces and range chop).
+  const mom12 = getMomentum(st, MOM_SHORT);
+  const mom24 = getMomentum(st, MOM_MED);
+  const mom36 = st.closes.length >= MOM_LONG ? getMomentum(st, MOM_LONG) : mom24;
+  if (mom36 < 0.012 * hurdleMult) return false;
+
+  const hi36 = getRollingHigh(st, RANGE_LOOKBACK);
+  if (hi36 > 0 && closeNum < hi36 * 0.994) return false;
+
+  // Directional smoothness (Efficiency Ratio): filters out choppy oscillations.
+  const er24 = getEfficiencyRatio(st, MOM_MED);
+  if (er24 < 0.28) return false;
+
+  // Fee-adjusted momentum & volatility-normalized Z-score breakout hurdle.
+  const vol = Math.sqrt(Math.max(st.ewmaVar, 1e-8));
+  const z12 = mom12 / (vol * Math.sqrt(MOM_SHORT));
+  const z24 = mom24 / (vol * Math.sqrt(MOM_MED));
+
+  if (mom12 < cfg.hurdle12 * hurdleMult || mom24 < cfg.hurdle24 * hurdleMult) return false;
+  if (z12 < cfg.zHurdle * hurdleMult || z24 < cfg.zHurdle * 0.90 * hurdleMult) return false;
+
+  // Lag-1 microstructure guard: avoid entering into a red reversal candle or extreme blow-off spike.
+  if (st.lastRet < -0.003 || st.lastRet > 0.025) return false;
+
+  return true;
+}
+
 function strategyDecide(asset: string, closeBig: bigint, closeNum: number): Decision {
   const st = updateIndicators(asset, closeNum);
+  checkCircuitBreaker();
+
   const heldQ = qty.get(asset) ?? 0n;
-  const n = st.closes.length;
+  const cfg = getConfig(asset);
+  const breadth = computeBreadth();
 
-  // Warmup: wait for 12 bars (3 hours)
-  if (n < 12) return { action: 'hold' };
+  // 1. Portfolio circuit breaker: flatten all open positions to BTC.
+  if (cbFlattenMode && heldQ > 0n) {
+    st.cooldownUntil = Math.max(st.cooldownUntil, stepIdx + ASSET_COOLDOWN_BARS);
+    return trySell(asset, 100, closeBig);
+  }
 
-  const lookback = 12;
-  const basePrice = st.closes[n - 1 - lookback] ?? st.closes[0]!;
-  const mom12 = basePrice > 0 ? (closeNum - basePrice) / basePrice : 0;
-  const vol = Math.sqrt(Math.max(st.ewmaVar, 1e-8));
-  const zBreakout = mom12 / (vol * Math.sqrt(lookback));
-
+  // 2. Manage open position.
   if (heldQ > 0n) {
-    // Exit on momentum reversal or trailing drop > 2%
-    const trailDrop = st.peakClose > 0 ? (st.peakClose - closeNum) / st.peakClose : 0;
-    if (st.emaFast < st.emaSlow || trailDrop > 0.02) {
+    const heldBars = st.entryStep >= 0 ? stepIdx - st.entryStep : 0;
+
+    // Guaranteed-minimum-trade low-risk exit after 1 bar.
+    if (st.isMinTradePos) {
+      if (heldBars >= 1) {
+        return trySell(asset, 100, closeBig);
+      }
+      return { action: 'hold' };
+    }
+
+    // Hard initial stop-loss from entry price (overrides min hold).
+    const entryLoss = st.entryPrice > 0 ? (st.entryPrice - closeNum) / st.entryPrice : 0;
+    if (entryLoss >= cfg.hardStop) {
+      st.cooldownUntil = Math.max(st.cooldownUntil, stepIdx + ASSET_COOLDOWN_BARS);
       return trySell(asset, 100, closeBig);
     }
+
+    // Per-position trailing stop from peak close (tightens after +5% gain).
+    const gainFromEntry = st.entryPrice > 0 ? (st.peakClose - st.entryPrice) / st.entryPrice : 0;
+    const activeTrail = gainFromEntry >= 0.05 ? cfg.tightTrail : cfg.trailStop;
+    const trailDrop = st.peakClose > 0 ? (st.peakClose - closeNum) / st.peakClose : 0;
+    if (trailDrop >= activeTrail) {
+      st.cooldownUntil = Math.max(st.cooldownUntil, stepIdx + ASSET_COOLDOWN_BARS);
+      return trySell(asset, 100, closeBig);
+    }
+
+    // Decisive trend breakdown after minimum hold period.
+    const m12 = getMomentum(st, MOM_SHORT);
+    if (heldBars >= MIN_HOLD_BARS && st.emaFast < st.emaSlow && closeNum < st.emaMid && m12 < -0.005 && breadth.posCount <= 1) {
+      st.cooldownUntil = Math.max(st.cooldownUntil, stepIdx + 8);
+      return trySell(asset, 100, closeBig);
+    }
+
     return { action: 'hold' };
   }
 
-  // Entry on positive EMA alignment + volatility-normalized breakout > 1.5 sigma + fee hurdle
-  if (st.emaFast > st.emaSlow && zBreakout > 1.5 && mom12 > 0.009) {
-    return tryBuy(asset, 33, closeBig);
+  // 3. No entries at the very end of the window.
+  if (stepIdx > LAST_SAFE_ENTRY_STEP) return { action: 'hold' };
+
+  // 4. Primary High-Conviction Breakout Entry (checked before min-trade fallback).
+  if (isStrongBreakout(asset, st, closeNum, breadth)) {
+    const vol = Math.sqrt(Math.max(st.ewmaVar, 1e-8));
+    const targetPct = computeTargetPct(asset, vol, breadth.posCount);
+    return tryBuy(asset, targetPct, closeBig, false);
+  }
+
+  // 5. Guaranteed Minimum Trade Guard (fires only if no strong signal has traded by step 240).
+  if (filledTrades === 0 && !hasPendingBuy() && stepIdx >= MIN_TRADE_STEP) {
+    const targetAsset = pickBestMinTradeAsset();
+    if (asset === targetAsset) {
+      return tryBuy(asset, MIN_PCT, closeBig, true);
+    }
   }
 
   return { action: 'hold' };
